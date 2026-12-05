@@ -1,0 +1,73 @@
+name: Probe 43656
+
+on:
+  push:
+    branches: [throwaway/43656-probe]
+  workflow_dispatch:
+    inputs:
+      repeats:
+        description: Runs of each test per job
+        default: "50"
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+        shard: [1, 2, 3]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          enable-cache: false
+      - run: uv pip install --system -e ".[voice,desktop,otlp]" --group dev
+      - name: Original test, repeated alone
+        env:
+          REPEATS: ${{ inputs.repeats || '50' }}
+        run: |
+          set +e
+          fail=0
+          for i in $(seq 1 "$REPEATS"); do
+            python -m pytest -q -n0 --no-cov --timeout=90 -p no:cacheprovider \
+              "test/test_remote_git_upload_credit.py::test_git_going_away_while_waiting_for_credit_sends_cancel" \
+              > "orig-$i.log" 2>&1 || { fail=$((fail+1)); echo "run $i FAILED"; tail -30 "orig-$i.log"; }
+          done
+          echo "original test: $fail failures of $REPEATS on ${{ matrix.os }}"
+      - name: Both files under load, as the shards run them
+        env:
+          REPEATS: ${{ inputs.repeats || '50' }}
+        run: |
+          set +e
+          fail=0
+          for i in $(seq 1 "$REPEATS"); do
+            python -m pytest -q -n2 --no-cov --timeout=90 -p no:cacheprovider \
+              test/test_remote_git_upload_credit.py test/test_remote_git_proxy_serve.py \
+              > "load-$i.log" 2>&1 || { fail=$((fail+1)); echo "load run $i FAILED"; grep -E "FAILED|Empty" "load-$i.log" | head; }
+          done
+          echo "under load: $fail failures of $REPEATS on ${{ matrix.os }}"
+      - name: Probe with logging
+        env:
+          REPEATS: ${{ inputs.repeats || '50' }}
+        run: |
+          set +e
+          for i in $(seq 1 "$REPEATS"); do
+            python -m pytest -q -s -n0 --no-cov --timeout=90 -p no:cacheprovider \
+              test/test_probe_43656.py > "probe-$i.log" 2>&1 || {
+              echo "probe run $i FAILED"; cat "probe-$i.log"; }
+          done
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: probe-${{ matrix.os }}-${{ matrix.shard }}
+          path: "*.log"
